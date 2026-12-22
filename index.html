@@ -1,0 +1,1379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Hope You Get Well Soon</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #000;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: Consolas, Menlo, "DejaVu Sans Mono", monospace;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+  }
+  canvas {
+    display: block;
+    background: #000;
+    box-shadow: 0 0 40px rgba(255, 180, 160, 0.08);
+    touch-action: manipulation;
+  }
+  #loader {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: rgb(240, 190, 170);
+    font-size: 15px;
+    z-index: 10;
+    transition: opacity 0.4s ease;
+  }
+  #bar-bg {
+    width: min(320px, 65vw);
+    height: 6px;
+    background: rgb(45, 25, 30);
+    border-radius: 3px;
+    margin-top: 14px;
+    overflow: hidden;
+  }
+  #bar {
+    width: 10%;
+    height: 100%;
+    background: rgb(240, 90, 90);
+    transition: width 0.15s ease;
+  }
+  #controls {
+    position: absolute;
+    bottom: 12px;
+    right: 12px;
+    display: flex;
+    gap: 8px;
+    opacity: 0.35;
+    transition: opacity 0.25s;
+    z-index: 5;
+  }
+  #controls:hover { opacity: 0.95; }
+  button {
+    background: rgba(35, 22, 26, 0.85);
+    color: #f5d6c6;
+    border: 1px solid rgba(240, 180, 160, 0.35);
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:active { transform: scale(0.96); }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="1080" height="1180"></canvas>
+  <div id="loader">
+    <div>wrapping the present...</div>
+    <div id="bar-bg"><div id="bar"></div></div>
+  </div>
+  <div id="controls">
+    <button id="btn-pause">Pause</button>
+    <button id="btn-restart">Replay</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  const W = 1080, H = 1180;
+  const CW = 8, CH = 15;
+  const ROWS = Math.floor(H / CH); // 78
+  const COLS = Math.floor(W / CW); // 135
+  const SECONDS = 13.4; // Ends cleanly on idle happy kitten without fading out to black
+  const RAMP = " .,:;-=+*#%@";
+
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  const loader = document.getElementById("loader");
+  const bar = document.getElementById("bar");
+
+  function fitCanvas() {
+    const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+    canvas.style.width = Math.floor(W * scale) + "px";
+    canvas.style.height = Math.floor(H * scale) + "px";
+  }
+  window.addEventListener("resize", fitCanvas);
+  fitCanvas();
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+
+  const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
+  const sm = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  const bump = (t, t0, w) => Math.exp(-Math.pow((t - t0) / w, 2));
+  const win = (t, a, b, e = 0.2) => sm((t - a) / e) * (1 - sm((t - b) / e));
+  const spring = (t, t0, k = 1.0, f = 3.0, damp = 4.0) => {
+    const u = t - t0;
+    return u < 0 ? 0.0 : k * Math.exp(-damp * u) * Math.sin(2 * Math.PI * f * u);
+  };
+
+  const T_W1 = 0.35, T_W2 = 0.9, T_POP = 1.45;
+  const T_BUMP = 6.6, T_DUCK = 8.3, T_UP = 9.2, T_MEOW = 9.9, T_TEXT = 10.5, T_PURR = 11.6;
+  const T_BOW = T_POP + 0.95;
+  const HID = 600.0;
+  const BEAT = 60 / 138, MUS0 = 3.25;
+
+  // Interactive pet state once animation completes
+  let isFinished = false;
+  let totalTime = 0.0;
+  let lastPetTime = -999;
+  let petCount = 0;
+  const liveHearts = [];
+  const liveSparkles = [];
+
+  function jump_r(u) {
+    if (u < 0) return HID;
+    let r = HID * (1 - sm(u / 0.26));
+    if (u > 0.26) {
+      r += -55 * Math.exp(-6 * (u - 0.26)) * Math.sin(2 * Math.PI * 2.0 * (u - 0.26));
+    }
+    return r;
+  }
+
+  function rise_at(t) {
+    let r;
+    if (t < T_POP) return HID;
+    if (t < T_DUCK) r = jump_r(t - T_POP);
+    else if (t < T_UP) r = HID * sm((t - T_DUCK - 0.08) / 0.24) - 14 * bump(t, T_DUCK + 0.02, 0.05);
+    else r = jump_r(t - T_UP);
+    return r + 3 * Math.sin(2 * Math.PI * t / 2.2);
+  }
+
+  function squash_at(t) {
+    let sq = 0.0;
+    for (const t0 of [T_POP, T_UP]) {
+      const u = t - t0;
+      if (u >= 0 && u < 0.26) sq -= 0.16 * Math.sin(Math.PI * u / 0.26);
+      sq += 0.13 * spring(t, t0 + 0.26, 1.0, 2.4, 5.0);
+    }
+    sq += 0.08 * bump(t, T_DUCK, 0.06);
+    return sq;
+  }
+
+  function pose_at(t, now) {
+    let head = 5.0 + 8 * win(t, 2.3, 3.1, 0.25) - 12 * win(t, 3.3, 4.2, 0.25);
+    const groove = sm((t - MUS0) / 0.5) * (1 - win(t, T_BUMP - 0.4, T_BUMP + 1.4, 0.2));
+    head += 3.0 * Math.sin(2 * Math.PI * (t - MUS0) / (3 * BEAT)) * groove;
+    let hdy = -2 * Math.sin(2 * Math.PI * t / 2.2) - 4 * Math.abs(Math.sin(Math.PI * (t - MUS0) / BEAT)) * groove;
+    head += 5 * spring(t, T_BUMP, 1.0, 2.6, 3.5);
+    head += 7 * Math.sin(2 * Math.PI * 3.5 * (t - T_BUMP - 0.35)) * win(t, T_BUMP + 0.35, T_BUMP + 1.2, 0.1);
+    if (t > T_UP) head += 3 * Math.sin((t - T_UP) * 2.2) * sm((t - T_UP - 0.4) / 0.5);
+    if (t > T_PURR) head += 6 * sm((t - T_PURR) / 0.6);
+
+    const perk = 14 * spring(t, T_POP + 0.3, 1.0, 4, 5) + 10 * spring(t, T_UP + 0.25, 1.0, 4, 5);
+    const ear = [
+      perk + 12 * spring(t, 3.0, 1.0, 5, 7),
+      -perk - 10 * spring(t, 4.3, 1.0, 5, 7) - 22 * spring(t, T_BUMP, 1.0, 4, 4.5) - 8 * spring(t, 12.8, 1.0, 5, 7)
+    ];
+
+    let face = "open";
+    if ((t >= T_POP && t < T_POP + 0.45) || (t >= T_MEOW && t < T_MEOW + 0.6)) face = "meow";
+    if ((t >= 3.85 && t < 3.97) || (t >= 5.2 && t < 5.3) || (t >= 5.42 && t < 5.52) || (t >= 7.9 && t < 8.02)) face = "shut";
+    if ((t >= T_BUMP && t < T_BUMP + 0.3) || (t >= T_UP && t < T_UP + 0.3)) face = "wide";
+    else if (t >= T_BUMP + 0.3 && t < T_BUMP + 1.4) face = "happy";
+    if (t >= T_PURR && !(t >= 12.6 && t < 13.1)) face = "happy";
+
+    let sq = squash_at(t);
+    let rise = rise_at(t);
+
+    // Interactive mode after animation finishes
+    if (isFinished) {
+      const petAge = now - lastPetTime;
+      const isPetting = petAge >= 0 && petAge < 1.9;
+      rise = 3 * Math.sin(2 * Math.PI * now / 2.2);
+      hdy = -2 * Math.sin(2 * Math.PI * now / 2.2);
+      head = 4 * Math.sin(now * 1.8);
+      ear[0] = 6 * Math.sin(now * 2.3);
+      ear[1] = -6 * Math.sin(now * 2.3 + 0.7);
+      face = "open"; // Waiting politely to be petted!
+
+      if (isPetting) {
+        face = "happy"; // Big happy smile (^ ^) with open mouth!
+        const dir = (petCount % 2 === 0) ? 1 : -1;
+        head += dir * 13 * Math.exp(-petAge * 1.4) * Math.cos(petAge * 7.5);
+        hdy += 12 * Math.exp(-petAge * 3.0) * Math.sin(petAge * 10);
+        sq += 0.11 * Math.exp(-petAge * 4.5) * Math.sin(petAge * 14);
+        ear[0] += 18 * spring(petAge, 0, 1.0, 4.5, 4.5);
+        ear[1] -= 18 * spring(petAge, 0, 1.0, 4.5, 4.5);
+      }
+    }
+
+    return { head, hdy, face, ear, rise, sq };
+  }
+
+  function makeCanvas(w = W, h = H) {
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    return [c, c.getContext("2d")];
+  }
+
+  function rgbStr(r, g, b, a = 1) {
+    return `rgba(${Math.round(clamp(r, 0, 1.5) * 255)},${Math.round(clamp(g, 0, 1.5) * 255)},${Math.round(clamp(b, 0, 1.5) * 255)},${clamp(a, 0, 1)})`;
+  }
+
+  const LmapCell = new Float32Array(ROWS * COLS * 3);
+  const LobjCell = new Float32Array(ROWS * COLS * 3);
+  const LcatCell = new Float32Array(ROWS * COLS * 3);
+  const dcell = new Float32Array(ROWS * COLS);
+  const phaseCell = new Float32Array(ROWS * COLS);
+
+  {
+    const rng = mulberry32(3);
+    const spots = [
+      [120, 260, 380, [0.7, 0.5, 0.3]],
+      [540, 650, 420, [0.45, 0.36, 0.26]],
+      [950, 400, 380, [0.4, 0.32, 0.2]]
+    ];
+    for (let r = 0; r < ROWS; r++) {
+      const y = (r + 0.5) * CH;
+      for (let c = 0; c < COLS; c++) {
+        const x = (c + 0.5) * CW;
+        const idx = r * COLS + c;
+        phaseCell[idx] = rng();
+        dcell[idx] = Math.hypot(x - 540, (y - 815) * 1.1);
+
+        let lr = 0.42, lg = 0.34, lb = 0.32;
+        for (const [sx, sy, sr, sc] of spots) {
+          const e = Math.exp(-((x - sx) ** 2 + (y - sy) ** 2) / (sr * sr));
+          lr += e * sc[0]; lg += e * sc[1]; lb += e * sc[2];
+        }
+        const v = clamp(1.3 - Math.hypot((x - W * 0.5) / W, (y - H * 0.55) / H) * 1.1, 0.55, 1);
+        lr = clamp(lr * v, 0, 1.35);
+        lg = clamp(lg * v, 0, 1.35);
+        lb = clamp(lb * v, 0, 1.35);
+
+        LmapCell[idx * 3] = lr; LmapCell[idx * 3 + 1] = lg; LmapCell[idx * 3 + 2] = lb;
+        LobjCell[idx * 3] = clamp(0.55 + 0.6 * lr, 0, 1.3);
+        LobjCell[idx * 3 + 1] = clamp(0.55 + 0.6 * lg, 0, 1.3);
+        LobjCell[idx * 3 + 2] = clamp(0.55 + 0.6 * lb, 0, 1.3);
+
+        const m = (lr + lg + lb) / 3;
+        LcatCell[idx * 3] = clamp(0.82 + 0.3 * m + 0.12 * (lr - m), 0, 1.15);
+        LcatCell[idx * 3 + 1] = clamp(0.82 + 0.3 * m + 0.12 * (lg - m), 0, 1.15);
+        LcatCell[idx * 3 + 2] = clamp(0.82 + 0.3 * m + 0.12 * (lb - m), 0, 1.15);
+      }
+    }
+  }
+
+  function sampleToGrid(srcCanvas, lightArr, opts = {}) {
+    const {
+      thr = 0.3, gamma = 1.4, lo = 0.0, hi = 1.0, sat = 1.25,
+      dim = 1.0, edgeDetect = true, isCat = false, stretch = false
+    } = opts;
+    const sctx = srcCanvas.getContext("2d");
+    const img = sctx.getImageData(0, 0, W, H).data;
+
+    const cov = new Float32Array(ROWS * COLS);
+    const rgb = new Float32Array(ROWS * COLS * 3);
+    const lumArr = new Float32Array(ROWS * COLS);
+
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        let sa = 0, sr = 0, sg = 0, sb = 0;
+        const y0 = r * CH, x0 = c * CW;
+        for (let dy = 0; dy < CH; dy++) {
+          let p = ((y0 + dy) * W + x0) * 4;
+          for (let dx = 0; dx < CW; dx++) {
+            const a = img[p + 3] / 255;
+            sa += a;
+            sr += (img[p] / 255) * a;
+            sg += (img[p + 1] / 255) * a;
+            sb += (img[p + 2] / 255) * a;
+            p += 4;
+          }
+        }
+        const n = CW * CH;
+        const cv = sa / n;
+        const idx = r * COLS + c;
+        cov[idx] = cv;
+        if (cv > 1e-4) {
+          const lr = lightArr ? lightArr[idx * 3] : 1;
+          const lg = lightArr ? lightArr[idx * 3 + 1] : 1;
+          const lb = lightArr ? lightArr[idx * 3 + 2] : 1;
+          const rr = (sr / n / cv) * lr;
+          const gg = (sg / n / cv) * lg;
+          const bb = (sb / n / cv) * lb;
+          rgb[idx * 3] = rr; rgb[idx * 3 + 1] = gg; rgb[idx * 3 + 2] = bb;
+          lumArr[idx] = 0.3 * rr + 0.55 * gg + 0.15 * bb;
+        }
+      }
+    }
+
+    let lo_s = 0.06, hi_s = 0.95;
+    if (stretch) {
+      const vals = [];
+      for (let i = 0; i < ROWS * COLS; i++) if (cov[i] > 0.3) vals.push(lumArr[i]);
+      if (vals.length > 20) {
+        vals.sort((a, b) => a - b);
+        lo_s = vals[Math.floor(vals.length * 0.03)];
+        hi_s = vals[Math.floor(vals.length * 0.97)];
+      }
+    }
+
+    const chars = new Int16Array(ROWS * COLS).fill(-1);
+    const colsOut = new Float32Array(ROWS * COLS * 3);
+
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const idx = r * COLS + c;
+        const cv = cov[idx];
+        let rr = rgb[idx * 3], gg = rgb[idx * 3 + 1], bb = rgb[idx * 3 + 2];
+        let mx = Math.max(rr, gg, bb);
+
+        let cr, cg, cb;
+        if (isCat) {
+          const mxSafe = Math.max(mx, 1e-3);
+          const lum = lumArr[idx];
+          let vv = 0.55 * mx + 0.45 * clamp(lum * 1.3, 0, 1.2);
+          if (stretch) {
+            vv = clamp((vv - lo_s) / Math.max(hi_s - lo_s, 1e-3), 0, 1) * 0.6 + 0.4;
+          }
+          const pinkness = clamp((rr - gg) * 2.2, 0, 1);
+          const vNorm = Math.max(Math.pow(clamp((vv - lo) / (hi - lo), 0, 1), gamma), pinkness * 0.88);
+          if (cv <= thr || vNorm <= 0.06) continue;
+          const lv = clamp(Math.round(vNorm * (RAMP.length - 1)), 1, RAMP.length - 1);
+          chars[idx] = RAMP.charCodeAt(lv);
+
+          const hr = rr / mxSafe, hg = gg / mxSafe, hb = bb / mxSafe;
+          const mh = (hr + hg + hb) / 3;
+          const br = clamp(0.42 + 0.75 * vv + pinkness * 0.15, 0, 1);
+          cr = clamp(mh + (hr - mh) * 1.2, 0, 1) * br;
+          cg = clamp(mh + (hg - mh) * 1.2, 0, 1) * br;
+          cb = clamp(mh + (hb - mh) * 1.2, 0, 1) * br;
+        } else {
+          const vNorm = Math.pow(clamp((mx - lo) / (hi - lo), 0, 1), gamma);
+          if (cv <= thr || vNorm <= 0.06) continue;
+          const lv = clamp(Math.round(vNorm * (RAMP.length - 1)), 1, RAMP.length - 1);
+          chars[idx] = RAMP.charCodeAt(lv);
+
+          const mxSafe = Math.max(mx, 1e-3);
+          const scale = clamp(0.4 + 0.8 * mx, 0, 1);
+          let tR = (rr / mxSafe) * scale;
+          let tG = (gg / mxSafe) * scale;
+          let tB = (bb / mxSafe) * scale;
+          const mean = (tR + tG + tB) / 3;
+          cr = clamp(mean + (tR - mean) * sat, 0, 1) * dim;
+          cg = clamp(mean + (tG - mean) * sat, 0, 1) * dim;
+          cb = clamp(mean + (tB - mean) * sat, 0, 1) * dim;
+        }
+
+        if (edgeDetect && cv > 0.3) {
+          const cl = c > 0 ? cov[idx - 1] : 0;
+          const cr_ = c < COLS - 1 ? cov[idx + 1] : 0;
+          const cu = r > 0 ? cov[idx - COLS] : 0;
+          const cd = r < ROWS - 1 ? cov[idx + COLS] : 0;
+          const gx = cr_ - cl, gy = cd - cu;
+          if (Math.hypot(gx, gy) > 0.45) {
+            let ang = (Math.atan2(gy, gx) * 180 / Math.PI) % 180;
+            if (ang < 0) ang += 180;
+            let ech;
+            if (ang < 22.5 || ang >= 157.5) ech = "|";
+            else if (ang < 67.5) ech = "/";
+            else if (ang < 112.5) ech = gy < 0 ? "_" : "-";
+            else ech = "\\";
+            chars[idx] = ech.charCodeAt(0);
+            cr = clamp(cr * 1.15, 0, 1);
+            cg = clamp(cg * 1.15, 0, 1);
+            cb = clamp(cb * 1.15, 0, 1);
+          }
+        }
+        colsOut[idx * 3] = cr; colsOut[idx * 3 + 1] = cg; colsOut[idx * 3 + 2] = cb;
+      }
+    }
+    return { chars, cols: colsOut };
+  }
+
+  // 1. Paint Room
+  const roomWindows = [];
+  function buildRoom() {
+    const [rc, g] = makeCanvas(W, H);
+    const rng = mulberry32(7);
+
+    const wallGrad = g.createLinearGradient(0, 0, 0, 980);
+    wallGrad.addColorStop(0, rgbStr(0.34, 0.22, 0.26));
+    wallGrad.addColorStop(1, rgbStr(0.24, 0.15, 0.17));
+    g.fillStyle = wallGrad;
+    g.fillRect(0, 0, W, 980);
+
+    const gx0 = 0, gy0 = 30, gx1 = 250, gy1 = 520, HZ = 372;
+    g.save();
+    g.beginPath(); g.rect(gx0, gy0, gx1 - gx0, gy1 - gy0); g.clip();
+    const skyGrad = g.createLinearGradient(0, gy0, 0, HZ);
+    skyGrad.addColorStop(0, rgbStr(0.1, 0.12, 0.3));
+    skyGrad.addColorStop(1, rgbStr(0.72, 0.42, 0.36));
+    g.fillStyle = skyGrad;
+    g.fillRect(gx0, gy0, gx1, HZ - gy0);
+
+    g.fillStyle = rgbStr(1.0, 0.8, 0.55);
+    g.beginPath(); g.arc(150, HZ - 6, 34, 0, Math.PI * 2); g.fill();
+
+    g.fillStyle = rgbStr(0.95, 0.95, 1.0);
+    for (let k = 0; k < 18; k++) {
+      g.beginPath();
+      g.arc(8 + rng() * 232, 40 + rng() * 130, 1.6, 0, Math.PI * 2);
+      g.fill();
+    }
+
+    const hillGrad = g.createLinearGradient(0, HZ - 34, 0, gy1);
+    hillGrad.addColorStop(0, rgbStr(0.22, 0.25, 0.36));
+    hillGrad.addColorStop(1, rgbStr(0.16, 0.18, 0.28));
+    g.fillStyle = hillGrad;
+    g.beginPath();
+    g.moveTo(0, HZ - 20); g.lineTo(60, HZ - 34); g.lineTo(140, HZ - 16);
+    g.lineTo(200, HZ - 30); g.lineTo(250, HZ - 12); g.lineTo(250, gy1); g.lineTo(0, gy1);
+    g.closePath(); g.fill();
+
+    const houses = [[12, 400, 46, 38], [70, 392, 40, 46], [124, 408, 52, 34], [190, 396, 44, 42]];
+    const hCols = [[0.42, 0.26, 0.3], [0.3, 0.28, 0.42], [0.46, 0.3, 0.24], [0.32, 0.36, 0.4]];
+    houses.forEach(([hx, hy, hw, hh], i) => {
+      g.fillStyle = rgbStr(...hCols[i]);
+      g.fillRect(hx, hy, hw, hh);
+      g.fillStyle = rgbStr(0.28, 0.22, 0.26);
+      g.beginPath(); g.moveTo(hx - 6, hy + 2); g.lineTo(hx + hw / 2, hy - 22); g.lineTo(hx + hw + 6, hy + 2); g.closePath(); g.fill();
+      for (const wx of [hx + 8, hx + hw - 18]) {
+        g.fillStyle = rgbStr(1.0, 0.82, 0.42);
+        g.fillRect(wx, hy + 12, 10, 12);
+        roomWindows.push([wx + 5, hy + 18]);
+      }
+    });
+
+    g.fillStyle = rgbStr(0.34, 0.3, 0.44);
+    g.fillRect(168, 352, 14, 48);
+    g.beginPath(); g.moveTo(164, 354); g.lineTo(175, 318); g.lineTo(186, 354); g.closePath(); g.fill();
+    g.fillStyle = rgbStr(1.0, 0.85, 0.45);
+    g.beginPath(); g.ellipse(175, 368, 3, 4, 0, 0, Math.PI * 2); g.fill();
+    g.restore();
+
+    g.fillStyle = rgbStr(0.92, 0.86, 0.8);
+    g.fillRect(gx1, gy0 - 20, 26, gy1 - gy0 + 50);
+    g.fillRect(gx0, gy1, gx1 + 30, 30);
+    g.fillRect(gx0, gy0 - 20, gx1 + 26, 20);
+    g.fillRect(120, gy0, 14, gy1 - gy0);
+    g.fillRect(gx0, 270, gx1 - gx0, 14);
+
+    g.fillStyle = rgbStr(1.0, 0.96, 0.88);
+    g.fillRect(60, 498, 14, 50);
+    g.fillStyle = rgbStr(1.0, 0.85, 0.4);
+    g.beginPath(); g.ellipse(67, 488, 5, 9, 0, 0, Math.PI * 2); g.fill();
+
+    const curGrad = g.createLinearGradient(0, 0, 0, 560);
+    curGrad.addColorStop(0, rgbStr(0.96, 0.88, 0.8));
+    curGrad.addColorStop(1, rgbStr(0.82, 0.7, 0.64));
+    g.fillStyle = curGrad;
+    g.beginPath();
+    g.moveTo(262, 0); g.lineTo(340, 0); g.lineTo(322, 200); g.lineTo(300, 330);
+    g.lineTo(318, 560); g.lineTo(262, 560); g.lineTo(272, 330); g.lineTo(282, 220);
+    g.closePath(); g.fill();
+
+    g.fillStyle = rgbStr(0.85, 0.12, 0.16);
+    g.beginPath(); g.roundRect(270, 322, 46, 18, 8); g.fill();
+
+    g.fillStyle = rgbStr(0.8, 0.72, 0.72);
+    for (let k = 0; k < 6; k++) {
+      g.beginPath(); g.roundRect(20 + k * 34, 600, 26, 300, 10); g.fill();
+    }
+    g.fillStyle = rgbStr(0.46, 0.3, 0.3);
+    g.fillRect(0, 930, W, 50);
+
+    const floorGrad = g.createLinearGradient(0, 980, 0, H);
+    floorGrad.addColorStop(0, rgbStr(0.5, 0.32, 0.24));
+    floorGrad.addColorStop(1, rgbStr(0.36, 0.22, 0.16));
+    g.fillStyle = floorGrad;
+    g.fillRect(0, 980, W, H - 980);
+
+    const imgData = g.getImageData(0, 0, W, H);
+    const d = imgData.data;
+    for (let y = 0; y < H; y++) {
+      const r = Math.min(ROWS - 1, Math.floor(y / CH));
+      for (let x = 0; x < W; x++) {
+        const c = Math.min(COLS - 1, Math.floor(x / CW));
+        const inGlass = (x >= gx0 && x <= gx1 && y >= gy0 && y <= gy1);
+        const lidx = (r * COLS + c) * 3;
+        const lr = inGlass ? 1.5 : LmapCell[lidx];
+        const lg = inGlass ? 1.5 : LmapCell[lidx + 1];
+        const lb = inGlass ? 1.5 : LmapCell[lidx + 2];
+        const p = (y * W + x) * 4;
+        d[p] = clamp(d[p] * lr, 0, 255);
+        d[p + 1] = clamp(d[p + 1] * lg, 0, 255);
+        d[p + 2] = clamp(d[p + 2] * lb, 0, 255);
+      }
+    }
+    g.putImageData(imgData, 0, 0);
+    return sampleToGrid(rc, null, { thr: 0.0, gamma: 1.4, dim: 0.85, edgeDetect: false });
+  }
+
+  function drawPatches(g, pts, seed, n = 22, alpha = 0.85) {
+    const r = mulberry32(seed);
+    const cols = [
+      [1.0, 0.56, 0.66], [1.0, 0.86, 0.42], [0.36, 0.78, 0.76],
+      [0.66, 0.58, 0.9], [1.0, 0.66, 0.42], [0.5, 0.68, 1.0]
+    ];
+    let minX = W, maxX = 0, minY = H, maxY = 0;
+    for (const [px, py] of pts) {
+      if (px < minX) minX = px; if (px > maxX) maxX = px;
+      if (py < minY) minY = py; if (py > maxY) maxY = py;
+    }
+    g.save();
+    g.beginPath();
+    pts.forEach(([px, py], i) => i === 0 ? g.moveTo(px, py) : g.lineTo(px, py));
+    g.closePath(); g.clip();
+    for (let i = 0; i < n; i++) {
+      const x = minX + r() * (maxX - minX);
+      const y = minY + r() * (maxY - minY);
+      const w = 34 + r() * 36;
+      const h = 60 + r() * 70;
+      g.fillStyle = rgbStr(...cols[i % cols.length], alpha);
+      g.beginPath(); g.roundRect(x - w / 2, y - h / 2, w, h, 6); g.fill();
+    }
+    g.restore();
+  }
+
+  function poly(g, pts, fill, stroke = null, lw = 3) {
+    g.beginPath();
+    pts.forEach(([px, py], i) => i === 0 ? g.moveTo(px, py) : g.lineTo(px, py));
+    g.closePath();
+    if (fill) { g.fillStyle = fill; g.fill(); }
+    if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw; g.stroke(); }
+  }
+
+  const FL = [210, 850], FR = [870, 850], BL = [270, 780], BR = [810, 780];
+  const KRAFT = [0.86, 0.68, 0.48], INNER = [0.74, 0.56, 0.38], RIBBON = [0.92, 0.1, 0.16];
+
+  function buildBoxBack() {
+    const [c, g] = makeCanvas(W, H);
+    const inGrad = g.createLinearGradient(0, 780, 0, 850);
+    inGrad.addColorStop(0, rgbStr(0.42, 0.3, 0.2));
+    inGrad.addColorStop(1, rgbStr(0.2, 0.13, 0.09));
+    poly(g, [BL, BR, FR, FL], inGrad);
+
+    poly(g, [BL, BR, [782, 652], [298, 652]], rgbStr(...INNER.map(v => v * 0.92)), rgbStr(...INNER.map(v => v * 0.45)), 3);
+    const leftPts = [BL, FL, [78, 826], [136, 752]];
+    poly(g, leftPts, rgbStr(...INNER), rgbStr(...INNER.map(v => v * 0.45)), 3);
+    drawPatches(g, leftPts, 62, 3, 0.7);
+
+    const rightPts = [BR, FR, [1002, 826], [944, 752]];
+    poly(g, rightPts, rgbStr(...INNER.map(v => v * 1.05)), rgbStr(...INNER.map(v => v * 0.45)), 3);
+    drawPatches(g, rightPts, 63, 3, 0.7);
+
+    return sampleToGrid(c, LobjCell, { thr: 0.3, gamma: 1.7, lo: 0.05, hi: 1.0, sat: 1.3 });
+  }
+
+  function buildBoxFront(closed = false, angleDeg = 0) {
+    const [c, g] = makeCanvas(W, H);
+    g.save();
+    if (angleDeg !== 0) {
+      g.translate(540, 1150);
+      g.rotate(-angleDeg * Math.PI / 180);
+      g.translate(-540, -1150);
+    }
+    const frontPts = [FL, FR, [850, 1150], [230, 1150]];
+    poly(g, frontPts, rgbStr(...KRAFT));
+    drawPatches(g, frontPts, 5, 22, 0.85);
+    g.strokeStyle = rgbStr(...KRAFT.map(v => v * 0.5)); g.lineWidth = 4;
+    g.beginPath(); g.moveTo(...FL); g.lineTo(230, 1150); g.moveTo(...FR); g.lineTo(850, 1150); g.stroke();
+
+    if (closed) {
+      const topPts = [BL, BR, FR, FL];
+      poly(g, topPts, rgbStr(...KRAFT.map(v => v * 1.08)));
+      drawPatches(g, topPts, 9, 6, 0.7);
+      g.strokeStyle = rgbStr(...KRAFT.map(v => v * 0.45)); g.lineWidth = 4;
+      g.beginPath(); g.moveTo(540, 780); g.lineTo(540, 850); g.stroke();
+
+      const ribQuads = [
+        [[526, 780], [554, 780], [568, 850], [512, 850]],
+        [[244, 804], [836, 804], [842, 826], [238, 826]],
+        [[512, 850], [568, 850], [566, 1150], [514, 1150]]
+      ];
+      for (const q of ribQuads) poly(g, q, rgbStr(...RIBBON), rgbStr(1.0, 0.82, 0.4), 2);
+      drawBowAt(g, 540, 800, 1.7);
+    } else {
+      const flapPts = [FL, FR, [884, 958], [196, 958]];
+      poly(g, flapPts, rgbStr(...INNER.map(v => v * 1.08)), rgbStr(...INNER.map(v => v * 0.45)), 3);
+      drawPatches(g, flapPts, 64, 4, 0.7);
+      g.strokeStyle = rgbStr(...RIBBON); g.lineWidth = 11; g.lineCap = "round";
+      g.beginPath(); g.moveTo(498, 856); g.quadraticCurveTo(470, 960, 500, 1060); g.stroke();
+      g.beginPath(); g.moveTo(582, 856); g.quadraticCurveTo(626, 950, 592, 1090); g.stroke();
+    }
+    g.strokeStyle = rgbStr(0.95, 0.82, 0.6); g.lineWidth = 6;
+    g.beginPath(); g.moveTo(...FL); g.lineTo(...FR); g.stroke();
+    g.restore();
+
+    return sampleToGrid(c, LobjCell, { thr: 0.3, gamma: closed ? 1.5 : 1.7, lo: 0.05, hi: 1.0, sat: 1.3 });
+  }
+
+  function drawBowAt(g, cx, cy, k = 1.7, angDeg = 0) {
+    g.save();
+    g.translate(cx, cy);
+    g.rotate(-angDeg * Math.PI / 180);
+    const q = (x, y) => [x * k, y * k];
+    const col = rgbStr(...RIBBON);
+    const hi = rgbStr(1.0, 0.25, 0.3);
+    poly(g, [q(0, 0), q(-56, -30), q(-62, 16), q(-9, 8)], col, hi, 2);
+    poly(g, [q(0, 0), q(56, -30), q(62, 16), q(9, 8)], col, hi, 2);
+    poly(g, [q(-7, 5), q(-28, 56), q(-12, 60), q(0, 12)], col, hi, 2);
+    poly(g, [q(7, 5), q(25, 58), q(40, 53), q(0, 12)], col, hi, 2);
+    g.fillStyle = hi;
+    g.beginPath(); g.ellipse(0, 3 * k, 14 * k, 13 * k, 0, 0, Math.PI * 2); g.fill();
+    g.restore();
+  }
+
+  function renderKittenGrid(t, pose) {
+    const [c, g] = makeCanvas(W, H);
+    const hx = 540, hy = 606, k = 1.4;
+    const sq = pose.sq || 0;
+    const sx = 1 + 0.6 * sq, sy = 1 - sq;
+    const seatY = 900 + pose.rise;
+
+    g.save();
+    g.translate(540, seatY);
+    g.scale(sx, sy);
+    g.translate(-540, -seatY);
+
+    // Body + shoulders
+    g.save();
+    g.translate(0, pose.rise);
+    const bodyGrad = g.createRadialGradient(500, 740, 30, 540, 810, 230);
+    bodyGrad.addColorStop(0, rgbStr(1.0, 0.99, 0.98));
+    bodyGrad.addColorStop(0.7, rgbStr(0.92, 0.91, 0.96));
+    bodyGrad.addColorStop(1, rgbStr(0.76, 0.74, 0.88));
+    g.fillStyle = bodyGrad;
+    g.beginPath();
+    g.ellipse(540, 850, 210, 130, 0, 0, Math.PI * 2);
+    g.ellipse(540, 760, 150, 90, 0, 0, Math.PI * 2);
+    g.ellipse(456, 796, 42, 54, 0, 0, Math.PI * 2);
+    g.ellipse(624, 796, 42, 54, 0, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+
+    // Head transform
+    const pivX = hx, pivY = hy + 120 * k;
+    g.save();
+    g.translate(pivX, pivY + pose.hdy + pose.rise);
+    g.rotate(-pose.head * Math.PI / 180);
+    g.translate(-pivX, -pivY);
+
+    const P = (dx, dy) => [hx + dx * k, hy + dy * k];
+    const R = v => v * k;
+
+    // Ears
+    [-1, 1].forEach((s, idx) => {
+      const ep = P(s * 100, -77);
+      g.save();
+      g.translate(ep[0], ep[1]);
+      g.rotate(-pose.ear[idx] * Math.PI / 180);
+      g.translate(-ep[0], -ep[1]);
+
+      poly(g, [P(s * 46, -99), P(s * 116, -189), P(s * 126, -199), P(s * 134, -183), P(s * 152, -65)], rgbStr(0.84, 0.84, 0.90));
+      poly(g, [P(s * 74, -87), P(s * 128, -170), P(s * 146, -65)], rgbStr(0.95, 0.62, 0.66));
+      g.restore();
+    });
+
+    // Fluffy round chibi head
+    const headGrad = g.createRadialGradient(hx - 45, hy - 55, 25, hx, hy + 10, R(175));
+    headGrad.addColorStop(0, rgbStr(1.0, 0.99, 0.98));
+    headGrad.addColorStop(0.75, rgbStr(0.95, 0.94, 0.98));
+    headGrad.addColorStop(1, rgbStr(0.78, 0.76, 0.90));
+    g.fillStyle = headGrad;
+    g.beginPath();
+    g.ellipse(...P(0, 8), R(162), R(150), 0, 0, Math.PI * 2);
+    g.ellipse(...P(-112, 52), R(54), R(48), 0, 0, Math.PI * 2);
+    g.ellipse(...P(112, 52), R(54), R(48), 0, 0, Math.PI * 2);
+    g.fill();
+
+    // Cheek tufts & cowlick
+    g.fillStyle = rgbStr(0.96, 0.95, 0.98);
+    for (const s of [-1, 1]) {
+      for (const [y0, ln, dy] of [[22, 34, -6], [50, 40, 6], [78, 32, 16]]) {
+        poly(g, [P(s * 148, y0 - 14), P(s * (150 + ln), y0 + dy), P(s * 140, y0 + 16)], g.fillStyle);
+      }
+    }
+    poly(g, [P(-14, -138), P(-30, -178), P(-2, -146)], g.fillStyle);
+    poly(g, [P(-2, -142), P(6, -186), P(12, -144)], g.fillStyle);
+    poly(g, [P(10, -140), P(32, -170), P(22, -136)], g.fillStyle);
+
+    // Bicolor grey-lavender patches on upper head
+    g.save();
+    g.beginPath();
+    g.ellipse(...P(0, 8), R(160), R(148), 0, 0, Math.PI * 2);
+    g.clip();
+    g.fillStyle = rgbStr(0.82, 0.82, 0.89);
+    g.beginPath();
+    g.ellipse(...P(-105, -65), R(95), R(85), -0.3, 0, Math.PI * 2);
+    g.ellipse(...P(105, -65), R(95), R(85), 0.3, 0, Math.PI * 2);
+    g.fill();
+    g.restore();
+
+    // Cute rosy blush & hatches
+    for (const s of [-1, 1]) {
+      const [bx, by] = P(s * 108, 86);
+      g.fillStyle = rgbStr(1.0, 0.58, 0.62, 0.75);
+      g.beginPath(); g.ellipse(bx, by, R(34), R(20), 0, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = rgbStr(0.85, 0.38, 0.45, 0.8); g.lineWidth = 4;
+      for (let m = 0; m < 3; m++) {
+        g.beginPath();
+        g.moveTo(bx + (m * 16 - 16) * k - 6 * k, by + 8 * k);
+        g.lineTo(bx + (m * 16 - 16) * k + 6 * k, by - 8 * k);
+        g.stroke();
+      }
+    }
+
+    // Eyes
+    const edx = 68, edy = 30, eg = 1.15;
+    for (const s of [-1, 1]) {
+      const [ex, ey] = P(s * edx, edy);
+      if (pose.face === "open" || pose.face === "wide") {
+        const g_ = eg * (pose.face === "wide" ? 1.12 : 1.0);
+        g.fillStyle = rgbStr(0.05, 0.12, 0.18);
+        g.beginPath(); g.ellipse(ex, ey, R(42 * g_), R(46 * g_), 0, 0, Math.PI * 2); g.fill();
+
+        const irisGrad = g.createLinearGradient(0, ey, 0, ey + R(42 * g_));
+        irisGrad.addColorStop(0, rgbStr(0.08, 0.22, 0.32));
+        irisGrad.addColorStop(1, rgbStr(0.45, 1.0, 1.2));
+        g.fillStyle = irisGrad;
+        g.beginPath(); g.ellipse(ex, ey + R(12 * g_), R(33 * g_), R(28 * g_), 0, 0, Math.PI * 2); g.fill();
+
+        g.fillStyle = "#ffffff";
+        g.beginPath(); g.ellipse(ex + R(12 * g_), ey - R(15 * g_), R(15 * g_), R(14 * g_), 0, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.ellipse(ex - R(15 * g_), ey + R(12 * g_), R(7 * g_), R(7 * g_), 0, 0, Math.PI * 2); g.fill();
+      } else if (pose.face === "shut") {
+        g.strokeStyle = rgbStr(0.12, 0.1, 0.14); g.lineWidth = R(16); g.lineCap = "round";
+        g.beginPath(); g.ellipse(ex, ey - R(6), R(42), R(32), 0, 0.12 * Math.PI, 0.88 * Math.PI); g.stroke();
+      } else {
+        g.strokeStyle = rgbStr(0.12, 0.1, 0.14); g.lineWidth = R(16); g.lineCap = "round";
+        g.beginPath(); g.ellipse(ex, ey + R(14), R(42), R(32), 0, 1.12 * Math.PI, 1.88 * Math.PI); g.stroke();
+      }
+    }
+
+    // Solid heart nose
+    g.fillStyle = rgbStr(1.0, 0.50, 0.68);
+    g.beginPath();
+    g.ellipse(...P(-8, 69), R(12), R(10), 0, 0, Math.PI * 2);
+    g.fill();
+    g.beginPath();
+    g.ellipse(...P(8, 69), R(12), R(10), 0, 0, Math.PI * 2);
+    g.fill();
+    g.beginPath();
+    g.moveTo(...P(-19.5, 70));
+    g.lineTo(...P(19.5, 70));
+    g.lineTo(...P(0, 88));
+    g.closePath();
+    g.fill();
+
+    // Mouth
+    if (pose.face === "meow" || pose.face === "wide") {
+      g.fillStyle = rgbStr(0.45, 0.1, 0.15);
+      g.beginPath(); g.ellipse(...P(0, 114), R(26), R(23), 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = rgbStr(1.0, 0.58, 0.72);
+      g.beginPath(); g.ellipse(...P(0, 125), R(16), R(9), 0, 0, Math.PI * 2); g.fill();
+    } else {
+      g.strokeStyle = rgbStr(0.4, 0.28, 0.3); g.lineWidth = R(5); g.lineCap = "round";
+      for (const s of [-1, 1]) {
+        const [mx, my] = P(s * 15, 89);
+        g.beginPath(); g.arc(mx, my, R(15), 0.15 * Math.PI, 0.85 * Math.PI); g.stroke();
+      }
+      if (pose.face === "happy") {
+        g.fillStyle = rgbStr(0.45, 0.1, 0.15);
+        g.beginPath(); g.ellipse(...P(0, 106), R(15), R(12), 0, 0, Math.PI * 2); g.fill();
+        g.fillStyle = rgbStr(1.0, 0.58, 0.72);
+        g.beginPath(); g.ellipse(...P(0, 112), R(10), R(6), 0, 0, Math.PI * 2); g.fill();
+      }
+    }
+
+    // Whiskers
+    g.strokeStyle = rgbStr(0.85, 0.85, 0.82); g.lineWidth = R(4); g.lineCap = "round";
+    for (const s of [-1, 1]) {
+      for (let w = 0; w < 3; w++) {
+        g.beginPath();
+        g.moveTo(...P(s * 118, 87 + w * 14));
+        g.quadraticCurveTo(...P(s * 185, 73 + w * 22), ...P(s * 245, 69 + w * 32));
+        g.stroke();
+      }
+    }
+
+    g.restore(); // head
+    g.restore(); // squash
+
+    g.clearRect(0, 880, W, H - 880);
+    return sampleToGrid(c, LcatCell, { thr: 0.3, gamma: 1.9, lo: 0.06, hi: 1.0, isCat: true, stretch: true });
+  }
+
+  function renderPawsGrid(t, pose, now) {
+    const [c, g] = makeCanvas(W, H);
+    const paws = [[456, 846], [624, 846]];
+    const isPetting = isFinished && (now - lastPetTime >= 0 && now - lastPetTime < 1.9);
+    paws.forEach(([px, py], i) => {
+      let kn = 0.0;
+      if (isPetting) {
+        kn = -9 * Math.max(0.0, Math.sin(2 * Math.PI * 2.2 * (now - lastPetTime) + i * Math.PI)) * (1 - (now - lastPetTime) / 1.9);
+      } else if (t > T_PURR && !isFinished) {
+        kn = -7 * Math.max(0.0, Math.sin(2 * Math.PI * 1.3 * (t - T_PURR) + i * Math.PI)) * sm((t - T_PURR) / 0.4);
+      }
+      const y = py + pose.rise + kn;
+      g.fillStyle = rgbStr(0.98, 0.97, 0.99);
+      g.beginPath();
+      g.ellipse(px, y - 12, 54, 32, 0, 0, Math.PI * 2);
+      for (const j of [-1, 0, 1]) g.ellipse(px + j * 28, y + 12, 19, 17, 0, 0, Math.PI * 2);
+      g.fill();
+
+      g.fillStyle = rgbStr(1.0, 0.6, 0.68);
+      g.strokeStyle = rgbStr(0.58, 0.54, 0.64); g.lineWidth = 4;
+      for (const j of [-0.5, 0.5]) {
+        g.beginPath(); g.arc(px + j * 28, y + 24, 5, 0, Math.PI * 2); g.fill();
+        g.beginPath(); g.moveTo(px + j * 28, y + 2); g.lineTo(px + j * 28, y + 20); g.stroke();
+      }
+    });
+    g.clearRect(0, 895, W, H - 895);
+    return sampleToGrid(c, LcatCell, { thr: 0.3, gamma: 1.9, lo: 0.06, hi: 1.0, isCat: true, stretch: true });
+  }
+
+  function buildTextData() {
+    const TCW = 6, TCH = 11;
+    const tRows = Math.floor(H / TCH), tCols = Math.floor(W / TCW);
+    const [tc, tg] = makeCanvas(tCols * TCW, tRows * TCH);
+    tg.fillStyle = "#ffffff";
+    tg.textAlign = "center";
+    tg.textBaseline = "top";
+    tg.font = `italic bold 78px "Segoe Script", "Apple Chancery", "Snell Roundhand", "Brush Script MT", Georgia, cursive`;
+    tg.fillText("Hope You", (tCols * TCW) / 2, 42);
+    tg.fillText("Get Well Soon", (tCols * TCW) / 2, 138);
+
+    const data = tg.getImageData(0, 0, tCols * TCW, tRows * TCH).data;
+    const pts = [];
+    let minOrd = Infinity, maxOrd = -Infinity;
+    for (let r = 0; r < tRows; r++) {
+      for (let c = 0; c < tCols; c++) {
+        let sum = 0;
+        for (let dy = 0; dy < TCH; dy++) {
+          let p = ((r * TCH + dy) * (tCols * TCW) + c * TCW) * 4;
+          for (let dx = 0; dx < TCW; dx++) { sum += data[p] / 255; p += 4; }
+        }
+        const cv = sum / (TCW * TCH);
+        if (cv > 0.32) {
+          const ord = c + (r * TCH > 120 ? 300 : 0);
+          if (ord < minOrd) minOrd = ord;
+          if (ord > maxOrd) maxOrd = ord;
+          pts.push({
+            x: c * TCW, y: r * TCH, cv, ord,
+            ch: cv > 0.65 ? "@" : (cv > 0.45 ? "#" : "*")
+          });
+        }
+      }
+    }
+    for (const p of pts) {
+      p.tOn = T_TEXT + ((p.ord - minOrd) / (maxOrd - minOrd + 1)) * 1.6;
+    }
+    return { pts, maxTOn: T_TEXT + 1.6 };
+  }
+
+  // Build crisp, bold, high-contrast "PET ME" ASCII prompt above the kitten's head
+  function buildPetMeData() {
+    const TCW = 5, TCH = 9;
+    const tRows = Math.floor(H / TCH), tCols = Math.floor(W / TCW);
+    const [tc, tg] = makeCanvas(tCols * TCW, tRows * TCH);
+    tg.fillStyle = "#ffffff";
+    tg.textAlign = "center";
+    tg.textBaseline = "middle";
+    tg.font = `900 56px "Arial Black", "Trebuchet MS", Verdana, sans-serif`;
+    tg.fillText("~ PET ME ~", (tCols * TCW) / 2, 276);
+
+    const data = tg.getImageData(0, 0, tCols * TCW, tRows * TCH).data;
+    const pts = [];
+    for (let r = 0; r < tRows; r++) {
+      for (let c = 0; c < tCols; c++) {
+        let sum = 0;
+        for (let dy = 0; dy < TCH; dy++) {
+          let p = ((r * TCH + dy) * (tCols * TCW) + c * TCW) * 4;
+          for (let dx = 0; dx < TCW; dx++) { sum += data[p] / 255; p += 4; }
+        }
+        const cv = sum / (TCW * TCH);
+        if (cv > 0.22) {
+          pts.push({
+            x: c * TCW, y: r * TCH, cv,
+            ch: cv > 0.5 ? "@" : "#"
+          });
+        }
+      }
+    }
+    return pts;
+  }
+
+  function makeParticles(n, seed) {
+    const r = mulberry32(seed);
+    const out = [];
+    for (let i = 0; i < n; i++) out.push([r(), r(), r(), r(), r()]);
+    return out;
+  }
+
+  function makeHearts() {
+    const rng = mulberry32(3);
+    const specs = [
+      [T_POP + 0.05, 540, 730, -8],
+      [T_UP + 0.05, 548, 460, -6],
+      [T_BUMP + 0.4, 560, 400, 3],
+      [T_MEOW + 0.1, 560, 360, 3],
+      [T_PURR + 0.3, 600, 400, 2],
+      [12.9, 520, 400, 2]
+    ];
+    const hp = [];
+    for (const [t0, x, y, n] of specs) {
+      for (let i = 0; i < Math.abs(n); i++) {
+        if (n < 0) {
+          const a = (2 * Math.PI * i) / Math.abs(n) + (rng() - 0.5) * 0.3;
+          const sp = (900 + rng() * 400) * 2.6;
+          hp.push({ t0, x, y, vx: Math.cos(a) * sp, vy: (Math.sin(a) * sp - 60), sz: 60 + rng() * 30, ph: rng(), radial: true });
+        } else {
+          hp.push({
+            t0: t0 + i * 0.12, x: x + (rng() - 0.5) * 60, y,
+            vx: (rng() - 0.5) * 80, vy: -(110 + rng() * 60),
+            sz: 70 + rng() * 30, ph: rng(), radial: false
+          });
+        }
+      }
+    }
+    return hp;
+  }
+
+  // Spawn floating hearts & sparkles when user touches the kitten
+  function triggerPet(canvasX, canvasY) {
+    lastPetTime = totalTime;
+    petCount++;
+    const cx = clamp(canvasX, 340, 740);
+    const cy = clamp(canvasY, 340, 720);
+
+    for (let i = 0; i < 6; i++) {
+      const spread = (i - 2.5) * 42 + (Math.random() - 0.5) * 24;
+      liveHearts.push({
+        t0: totalTime + i * 0.06,
+        x: cx + spread * 0.65,
+        y: cy - 30 + (Math.random() - 0.5) * 30,
+        vx: spread * 0.65,
+        vy: -(125 + Math.random() * 75),
+        sz: 65 + Math.random() * 32,
+        ph: Math.random(),
+        radial: false
+      });
+    }
+    for (let i = 0; i < 18; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 160 + Math.random() * 260;
+      liveSparkles.push({
+        t0: totalTime,
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 60,
+        hue: PASTEL[i % PASTEL.length],
+        ch: i % 2 === 0 ? "*" : "+"
+      });
+    }
+  }
+
+  function handleCanvasTap(clientX, clientY) {
+    if (!isFinished) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((clientX - rect.left) / rect.width) * W;
+    const y = ((clientY - rect.top) / rect.height) * H;
+    triggerPet(x, y);
+  }
+
+  canvas.addEventListener("pointerdown", e => {
+    handleCanvasTap(e.clientX, e.clientY);
+  });
+
+  function drawGrid(grid, brightnessFn = null) {
+    ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, "DejaVu Sans Mono", monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const { chars, cols } = grid;
+    for (let r = 0; r < ROWS; r++) {
+      const cy = r * CH + CH * 0.5;
+      for (let c = 0; c < COLS; c++) {
+        const idx = r * COLS + c;
+        const chCode = chars[idx];
+        if (chCode < 0) continue;
+        let cr = cols[idx * 3], cg = cols[idx * 3 + 1], cb = cols[idx * 3 + 2];
+        if (brightnessFn) {
+          const res = brightnessFn(r, c, idx, cr, cg, cb);
+          if (!res) continue;
+          [cr, cg, cb] = res;
+        }
+        ctx.fillStyle = "#080406";
+        ctx.fillRect(c * CW, r * CH, CW, CH);
+        ctx.fillStyle = rgbStr(cr, cg, cb);
+        ctx.fillText(String.fromCharCode(chCode), c * CW + CW * 0.5, cy);
+      }
+    }
+  }
+
+  function drawGlow(x, y, rad, amp, [r, g, b]) {
+    if (amp <= 0.5) return;
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const R = rad * 2.2;
+    const grad = ctx.createRadialGradient(x, y, 0, x, y, R);
+    const a = clamp(amp / 140, 0, 0.75);
+    grad.addColorStop(0, rgbStr(r, g, b, a));
+    grad.addColorStop(0.45, rgbStr(r, g, b, a * 0.35));
+    grad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(x, y, R, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStarGlint(x, y, g, col = [1.0, 1.0, 0.95]) {
+    if (g < 0.05) return;
+    drawGlow(x, y, 22, 70 * g, col);
+    ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, monospace`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    const pts = [[0, 0, "*"]];
+    if (g > 0.3) pts.push([-1, 0, "-"], [1, 0, "-"], [0, -1, "|"], [0, 1, "|"]);
+    if (g > 0.7) pts.push([-2, 0, "-"], [2, 0, "-"], [0, -2, "|"], [0, 2, "|"]);
+    for (const [dx, dy, ch] of pts) {
+      const k = g * (dx === 0 && dy === 0 ? 1 : 0.75);
+      ctx.fillStyle = rgbStr(col[0] * k, col[1] * k, col[2] * k);
+      ctx.fillText(ch, x + dx * CW, y + dy * CH);
+    }
+  }
+
+  const PASTEL = [[1.0, 0.6, 0.75], [1.0, 0.9, 0.5], [0.5, 0.9, 0.9], [0.75, 0.65, 1.0], [1.0, 1.0, 1.0]];
+  const RAINBOW = [[1.0, 0.35, 0.35], [1.0, 0.7, 0.3], [1.0, 1.0, 0.4], [0.4, 1.0, 0.5], [0.4, 0.7, 1.0], [0.8, 0.5, 1.0]];
+
+  function drawParticles(P, t0, t, x0, y0, life, hues, spd = [500, 1100], up = true) {
+    const a = t - t0;
+    if (a < 0 || a > life) return;
+    ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, monospace`;
+    ctx.textAlign = "left"; ctx.textBaseline = "top";
+    for (const p of P) {
+      const ang = up ? (-Math.PI / 2 + (p[0] - 0.5) * 2.6) : p[0] * 2 * Math.PI;
+      const v = spd[0] + p[1] * (spd[1] - spd[0]);
+      const x = x0 + Math.cos(ang) * v * a * Math.exp(-a * 1.2);
+      const y = y0 + Math.sin(ang) * v * a * Math.exp(-a * 1.2) + 380 * a * a;
+      const f = Math.pow(1 - a / life, 1.2) * (0.6 + 0.4 * Math.sin(t * 25 + p[3] * 30));
+      const h = hues[Math.floor(p[2] * hues.length) % hues.length];
+      const ch = p[4] > 0.6 ? "*" : (p[4] > 0.3 ? "+" : "'");
+      ctx.fillStyle = rgbStr(h[0] * f, h[1] * f, h[2] * f);
+      ctx.fillText(ch, x, y);
+    }
+  }
+
+  function drawSparkleRing(t, t0, x, y, dur = 0.85, r1 = 480) {
+    if (t < t0 || t >= t0 + dur) return;
+    const q = (t - t0) / dur;
+    const n = 48;
+    const rr = 80 + r1 * (1 - (1 - q) ** 2);
+    const hues = [[1.0, 0.6, 0.8], [1.0, 0.95, 0.6], [0.6, 0.9, 1.0]];
+    const f = Math.pow(1 - q, 1.3);
+    ctx.font = `bold 19px Consolas, Menlo, monospace`;
+    ctx.textAlign = "left"; ctx.textBaseline = "top";
+    for (let i = 0; i < n; i++) {
+      const th = (2 * Math.PI * i) / n;
+      const h = hues[i % 3];
+      ctx.fillStyle = rgbStr(h[0] * f, h[1] * f, h[2] * f);
+      ctx.fillText("*", x + Math.cos(th) * rr, y + Math.sin(th) * rr * 0.9);
+    }
+  }
+
+  function drawHearts(t, hp) {
+    ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, monospace`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    for (let i = hp.length - 1; i >= 0; i--) {
+      const h = hp[i];
+      const a = t - h.t0;
+      if (a < 0) continue;
+      if (a > 1.8) {
+        if (hp === liveHearts) hp.splice(i, 1);
+        continue;
+      }
+      let x_, y_;
+      if (h.radial) {
+        x_ = h.x + h.vx * (1 - Math.exp(-3 * a)) / 3;
+        y_ = h.y + h.vy * (1 - Math.exp(-3 * a)) / 3 + 30 * a * a;
+      } else {
+        x_ = h.x + h.vx * a + 18 * Math.sin(a * 5 + h.ph * 9);
+        y_ = h.y + h.vy * a;
+      }
+      const size = h.sz * sm(a / 0.15) * (1 + 0.25 * Math.exp(-a * 6) * Math.sin(a * 30));
+      if (size <= 8) continue;
+      const fade = 1 - sm((a - 1.2) / 0.6);
+      const n = Math.max(Math.floor(size / CW), 3);
+      const cr0 = Math.floor(y_ / CH), cc0 = Math.floor(x_ / CW);
+      for (let dr = -n; dr <= n; dr++) {
+        for (let dc = -n; dc <= n; dc++) {
+          const r_ = cr0 + dr, c_ = cc0 + dc;
+          if (r_ < 0 || r_ >= ROWS || c_ < 0 || c_ >= COLS) continue;
+          const x = (dc * CW) / (size / 2.2);
+          const y = -(dr * CH) / (size / 2.2) + 0.25;
+          const f = (x * x + y * y - 1) ** 3 - x * x * y ** 3;
+          if (f <= 0) {
+            const sh = Math.min(-f * 6, 1.0);
+            const ch = fade > 0.4 ? (sh > 0.5 ? "@" : "#") : "+";
+            const k = 0.45 + 0.55 * fade;
+            ctx.fillStyle = "#080406";
+            ctx.fillRect(c_ * CW, r_ * CH, CW, CH);
+            ctx.fillStyle = rgbStr(1.0 * k, (0.42 + 0.2 * (1 - sh)) * k, 0.62 * k);
+            ctx.fillText(ch, c_ * CW + CW * 0.5, r_ * CH + CH * 0.5);
+          }
+        }
+      }
+    }
+  }
+
+  let roomGrid, boxBackGrid, boxFrontOpenGrid, textData, petMePts, glit, glit2, rain, bowsp, hp;
+  function initScene(onReady) {
+    bar.style.width = "25%";
+    setTimeout(() => {
+      roomGrid = buildRoom();
+      boxBackGrid = buildBoxBack();
+      bar.style.width = "55%";
+      setTimeout(() => {
+        boxFrontOpenGrid = buildBoxFront(false, 0);
+        textData = buildTextData();
+        petMePts = buildPetMeData();
+        glit = makeParticles(90, 3);
+        glit2 = makeParticles(40, 4);
+        rain = makeParticles(30, 5);
+        bowsp = makeParticles(16, 6);
+        hp = makeHearts();
+        bar.style.width = "100%";
+        setTimeout(onReady, 180);
+      }, 20);
+    }, 20);
+  }
+
+  function renderFrame(t, now) {
+    ctx.fillStyle = "#000000";
+    ctx.fillRect(0, 0, W, H);
+
+    const animT = isFinished ? now : t;
+
+    const rWave = t > T_POP ? (t - T_POP) * 1700 : -1;
+    drawGrid(roomGrid, (r, c, idx, cr, cg, cb) => {
+      const d = dcell[idx];
+      const reached = isFinished || d < rWave;
+      const lit = reached ? 1.0 : 0.16;
+      const k = (!isFinished && reached) ? clamp(1 - (rWave - d) / 160, 0, 1) : 0;
+      const pulse = 1 + 0.06 * Math.sin(animT * 1.6 - phaseCell[idx] * 6);
+      let rr = cr * lit * pulse;
+      let gg = cg * lit * pulse;
+      let bb = cb * lit * pulse;
+      rr = rr * (1 - 0.7 * k) + 1.0 * 0.85 * k;
+      gg = gg * (1 - 0.7 * k) + 0.9 * 0.85 * k;
+      bb = bb * (1 - 0.7 * k) + 0.7 * 0.85 * k;
+      return [rr, gg, bb];
+    });
+
+    const L_all = isFinished ? 1.0 : sm((t - T_POP) / 0.7);
+
+    ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, monospace`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    roomWindows.forEach(([wx, wy], i) => {
+      const fl = (0.75 + 0.25 * Math.sin(animT * (2 + (i % 3)) + i * 1.7) * Math.sin(animT * 5.1 + i)) * (0.3 + 0.7 * L_all);
+      drawGlow(wx, wy, 16, 34 * fl, [1.0, 0.78, 0.38]);
+      ctx.fillStyle = rgbStr(1.0 * fl, 0.85 * fl, 0.45 * fl);
+      ctx.fillText("#", wx, wy);
+      const gl = Math.pow(Math.max(0.0, Math.sin(animT * (1.3 + 0.21 * i) + i * 2.4)), 14) * (0.3 + 0.7 * L_all);
+      drawStarGlint(wx, wy - 4, gl, [1.0, 0.95, 0.75]);
+    });
+    drawGlow(67, 488, 22, (20 + 8 * Math.sin(animT * 13) * Math.sin(animT * 5.3)) * (0.3 + 0.7 * L_all), [1.0, 0.7, 0.3]);
+
+    const pose = pose_at(t, now);
+    if (!isFinished && t < T_POP) {
+      const ang = 4 * spring(t, T_W1, 1.0, 3, 6) - 4 * spring(t, T_W2, 1.0, 3, 6) + (1.2 * Math.sin(t * 70) * sm((t - 1.1) / 0.3));
+      const closedGrid = buildBoxFront(true, ang);
+      drawGrid(closedGrid, (r, c, idx, cr, cg, cb) => [cr * 0.85, cg * 0.85, cb * 0.85]);
+
+      const leak = 0.4 + 0.6 * sm(t / T_POP) + 0.3 * (bump(t, T_W1, 0.08) + bump(t, T_W2, 0.08));
+      drawGlow(540, 815, 60, 40 * leak, [1.0, 0.85, 0.55]);
+      ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, monospace`;
+      for (let q = 0; q < 6; q++) {
+        const yq = 790 - ((t * 140 + q * 37) % 160);
+        const f = leak * (1 - (790 - yq) / 160);
+        ctx.fillStyle = rgbStr(1.0 * f, 0.9 * f, 0.6 * f);
+        ctx.fillText(q % 2 ? "|" : ":", 500 + (q % 3) * 40 + 8 * Math.sin(t * 3 + q), yq);
+      }
+    } else {
+      drawGrid(boxBackGrid);
+      if (pose.rise < HID - 30) {
+        drawGrid(renderKittenGrid(animT, pose));
+      }
+      drawGrid(boxFrontOpenGrid);
+      if (pose.rise < HID - 30) {
+        drawGrid(renderPawsGrid(animT, pose, now));
+      }
+
+      // Flying / landed red bow
+      const u = isFinished ? 1.0 : Math.min((t - T_POP) / (T_BOW - T_POP), 1.0);
+      const bx = 540 + (150 - 540) * u;
+      const by = 800 + (1075 - 800) * u - 1500 * u * (1 - u);
+      const bang = isFinished ? -380 : (-380 * sm(u) + (t > T_BOW ? 6 * spring(t, T_BOW, 1.0, 3, 5) : 0));
+      const [bc, bg] = makeCanvas(W, H);
+      drawBowAt(bg, bx, by, 1.7, bang);
+      const bowGrid = sampleToGrid(bc, LobjCell, { thr: 0.3, gamma: 0.55, lo: 0.05, hi: 1.0, sat: 1.3 });
+      drawGrid(bowGrid, (r, c, idx, cr, cg, cb) => [clamp(cr * 1.6, 0, 1), clamp(cg * 1.6, 0, 1), clamp(cb * 1.6, 0, 1)]);
+      if (!isFinished) {
+        drawParticles(bowsp, T_BOW, t, 150, 1075, 0.8, PASTEL, [150, 380]);
+      }
+    }
+
+    if (!isFinished) {
+      drawParticles(glit, T_POP, t, 540, 800, 1.7, PASTEL);
+      drawParticles(glit2, T_UP, t, 548, 420, 1.3, PASTEL, [300, 700]);
+      drawParticles(rain, T_BUMP, t, 640, 500, 1.2, RAINBOW, [200, 520], false);
+      for (const [t0, y0] of [[T_POP, 760], [T_UP, 470]]) {
+        if (t >= t0 && t < t0 + 0.5) {
+          drawGlow(540, y0, 380, 75 * Math.pow(1 - (t - t0) / 0.5, 2), [1.0, 0.78, 0.9]);
+        }
+        drawSparkleRing(t, t0 + 0.03, 540, y0, 0.85, t0 === T_POP ? 480 : 340);
+      }
+      drawHearts(t, hp);
+    } else {
+      // Draw interactive sparkles & love hearts from touches
+      ctx.font = `bold ${Math.round(CH * 0.95)}px Consolas, Menlo, monospace`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      for (let i = liveSparkles.length - 1; i >= 0; i--) {
+        const sp = liveSparkles[i];
+        const a = now - sp.t0;
+        if (a > 0.95) {
+          liveSparkles.splice(i, 1);
+          continue;
+        }
+        const f = Math.pow(1 - a / 0.95, 1.2);
+        const sx = sp.x + sp.vx * a;
+        const sy = sp.y + sp.vy * a + 160 * a * a;
+        ctx.fillStyle = rgbStr(sp.hue[0] * f, sp.hue[1] * f, sp.hue[2] * f);
+        ctx.fillText(sp.ch, sx, sy);
+      }
+      drawHearts(now, liveHearts);
+    }
+
+    // "Hope You Get Well Soon" handwriting reveal
+    if (isFinished || t > T_TEXT) {
+      ctx.font = `bold 11px Consolas, Menlo, monospace`;
+      ctx.textAlign = "left"; ctx.textBaseline = "top";
+      let latestPt = null;
+      for (const p of textData.pts) {
+        const dd = isFinished ? 1.0 : (t - p.tOn);
+        if (dd < 0) continue;
+        if (!latestPt || p.tOn > latestPt.tOn) latestPt = p;
+        ctx.fillStyle = "rgba(8, 4, 6, 0.88)";
+        ctx.fillRect(p.x - 3, p.y - 3, 12, 17);
+        if (dd < 0.2) {
+          ctx.fillStyle = rgbStr(1.0, 1.0, 0.92);
+        } else {
+          const b = 0.75 + 0.35 * p.cv;
+          ctx.fillStyle = rgbStr(1.0 * b, 0.88 * b, 0.62 * b);
+        }
+        ctx.fillText(p.ch, p.x, p.y);
+      }
+      if (!isFinished && latestPt && t < textData.maxTOn + 0.1) {
+        drawGlow(latestPt.x, latestPt.y, 40, 50, [1.0, 0.92, 0.7]);
+      }
+    }
+
+    // "~ PET ME ~" prompt floating clearly above kitten's head once animation ends
+    if (isFinished) {
+      const bobY = Math.sin(now * 3.0) * 5;
+      const pulse = 0.90 + 0.10 * Math.sin(now * 4.5);
+      drawGlow(540, 276 + bobY, 190, 38 * pulse, [1.0, 0.60, 0.82]);
+      ctx.font = `bold 11px Consolas, Menlo, "DejaVu Sans Mono", monospace`;
+      ctx.textAlign = "left"; ctx.textBaseline = "top";
+      // Solid dark backing behind all letters first so edges never overlap characters
+      for (const p of petMePts) {
+        ctx.fillStyle = "rgba(6, 2, 4, 0.96)";
+        ctx.fillRect(p.x - 5, p.y + bobY - 5, 15, 19);
+      }
+      for (const p of petMePts) {
+        ctx.fillStyle = rgbStr(1.0 * pulse, 0.88 * pulse, 0.95 * pulse);
+        ctx.fillText(p.ch, p.x, p.y + bobY);
+      }
+    }
+
+    // Fade in at start (no fade out at end so kitten stays visible to pet!)
+    const fade = sm(t / 0.25);
+    if (!isFinished && fade < 0.999) {
+      ctx.fillStyle = `rgba(0,0,0,${1 - fade})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  let t = 0.0, paused = false, lastTs = null;
+  const btnPause = document.getElementById("btn-pause");
+  const btnRestart = document.getElementById("btn-restart");
+
+  btnPause.onclick = () => {
+    paused = !paused;
+    btnPause.textContent = paused ? "Play" : "Pause";
+  };
+  btnRestart.onclick = () => {
+    t = 0.0;
+    isFinished = false;
+    lastPetTime = -999;
+    liveHearts.length = 0;
+    liveSparkles.length = 0;
+    canvas.style.cursor = "default";
+    paused = false;
+    btnPause.textContent = "Pause";
+  };
+  window.addEventListener("keydown", e => {
+    if (e.code === "Space") btnPause.click();
+    else if (e.key === "r" || e.key === "R") btnRestart.click();
+  });
+
+  function loop(ts) {
+    if (lastTs === null) lastTs = ts;
+    const dt = Math.min((ts - lastTs) / 1000, 0.05);
+    lastTs = ts;
+    if (!paused) {
+      totalTime += dt;
+      if (!isFinished) {
+        t += dt;
+        if (t >= SECONDS) {
+          t = SECONDS;
+          isFinished = true;
+          canvas.style.cursor = "pointer";
+        }
+      }
+    }
+    renderFrame(t, totalTime);
+    requestAnimationFrame(loop);
+  }
+
+  initScene(() => {
+    loader.style.opacity = "0";
+    setTimeout(() => loader.remove(), 450);
+    requestAnimationFrame(loop);
+  });
+})();
+</script>
+</body>
+</html>
